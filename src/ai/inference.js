@@ -27,6 +27,30 @@ function getWebllm() {
 let engine = null
 let activeModelId = null
 
+/** Categorized engine failure so the UI can show a friendly recovery screen. */
+export class EngineError extends Error {
+  constructor(type, message, original) {
+    super(message)
+    this.name = 'EngineError'
+    this.type = type // 'message-order' | 'model-not-loaded' | 'disposed' | 'device-lost' | 'unknown'
+    this.original = original
+  }
+}
+
+function classifyEngineError(err) {
+  if (!err) return 'unknown'
+  const msg = String(err?.message || err)
+  const name = String(err?.name || '')
+  if (/(MessageOrder|SystemMessageOrder)/.test(name) || /MessageOrder/.test(msg))
+    return 'message-order'
+  if (/ModelNotLoaded/.test(name) || /Model not loaded before/.test(msg))
+    return 'model-not-loaded'
+  if (/already been disposed|disposed|GetHandle/.test(msg)) return 'disposed'
+  if (/device.{0,4}lost|GetDeviceRemovedReason|DXGI_ERROR|webgpu/i.test(msg))
+    return 'device-lost'
+  return 'unknown'
+}
+
 export function isEngineReady() {
   return !!engine
 }
@@ -64,18 +88,27 @@ export async function initModel(modelId, { onProgress } = {}) {
 /**
  * Generate a reply for `messages` (already includes the system prompt).
  * Streams deltas to `onDelta` with the running text. Returns the full reply.
+ *
+ * Every error path is wrapped into an `EngineError` so the UI can show the
+ * right recovery screen (transient vs. device-lost).
  */
 export async function generate(messages, { onDelta, signal } = {}) {
-  if (!engine) throw new Error('The AI model is not loaded.')
+  if (!engine)
+    throw new EngineError('model-not-loaded', 'The AI model is not loaded.')
 
-  const stream = await engine.chat.completions.create({
-    messages,
-    stream: true,
-    temperature: 0.85,
-    top_p: 0.95,
-    repetition_penalty: 1.15,
-    max_tokens: 512
-  })
+  let stream
+  try {
+    stream = await engine.chat.completions.create({
+      messages,
+      stream: true,
+      temperature: 0.85,
+      top_p: 0.95,
+      repetition_penalty: 1.15,
+      max_tokens: 512
+    })
+  } catch (err) {
+    throw new EngineError(classifyEngineError(err), 'Failed to start generation.', err)
+  }
 
   let text = ''
   try {
@@ -95,9 +128,8 @@ export async function generate(messages, { onDelta, signal } = {}) {
       }
     }
   } catch (err) {
-    // Interruptions surface as an aborted stream in some browsers — not fatal.
-    if (signal?.aborted) return text.trim()
-    throw err
+    if (signal?.aborted) return text.trim() || ''
+    throw new EngineError(classifyEngineError(err), err?.message || String(err), err)
   }
   return text.trim()
 }
@@ -107,7 +139,8 @@ export async function resetChat() {
   try {
     await engine?.resetChat?.()
   } catch {
-    /* engine may be mid-lifecycle; the next generate() replaces history anyway */
+    /* engine may be disposed (device-lost); the next generate() replaces
+       history anyway. */
   }
 }
 
@@ -116,8 +149,18 @@ export async function unloadModel() {
   try {
     await engine?.unload?.()
   } catch {
-    /* ignore */
+    /* engine is already disposed — just drop the reference */
   }
+  engine = null
+  activeModelId = null
+}
+
+/**
+ * Reset the engine reference without touching it. Used after a fatal GPU
+ * error (device-lost) where unload() can't be called safely on a disposed
+ * handle.
+ */
+export function discardEngine() {
   engine = null
   activeModelId = null
 }

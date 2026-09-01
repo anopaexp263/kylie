@@ -15,6 +15,7 @@ import { ConfirmDialog } from './components/ConfirmDialog'
 import { Toast } from './components/Toast'
 import { getModelPreset } from './ai/modelConfig'
 import { getStorageEstimate, requestPersistentStorage } from './ai/model'
+import { EngineError } from './ai/inference'
 
 const SETTINGS_KEY = 'kylie:settings:v1'
 
@@ -59,6 +60,53 @@ function ModelErrorScreen({ error, onRetry }) {
   )
 }
 
+/**
+ * Shown when the GPU device is permanently lost (DXGI_ERROR_DEVICE_HUNG on
+ * Windows, similar failures elsewhere). WebLLM keeps throwing on a disposed
+ * engine, so the only sensible action is to reload the model — never to
+ * retry the same generation.
+ */
+function DeviceLostOverlay({ ai, onRecover }) {
+  const isLoading = ai.status === 'loading'
+  const isReady = ai.status === 'ready'
+  return (
+    <div className="compat">
+      <div className="compat-cloud" aria-hidden="true">
+        <div className="compat-cloud-dot" />
+      </div>
+      <h1 className="compat-title">Your device lost its AI handle.</h1>
+      <p className="compat-body">
+        This usually means the GPU ran out of memory or another app crashed
+        while Kylie was using it. Kylie doesn't have any persistent state, so
+        restarting her is safe — your conversation will be cleared.
+      </p>
+      <ul className="compat-tips">
+        <li>Close other GPU-heavy tabs (games, 3D editors, other AI chats).</li>
+        <li>Reload Kylie from <strong>Settings → AI model → Fast</strong> (0.5B) to use less memory.</li>
+        <li>If the same error keeps happening, your GPU may be overheating or underpowered for any local LLM.</li>
+      </ul>
+      <button
+        type="button"
+        className="btn btn--primary"
+        onClick={onRecover}
+        disabled={isLoading}
+      >
+        {isLoading
+          ? `Restarting ${getModelPreset(ai.modelId).label}…`
+          : isReady
+            ? 'Ready — back to Kylie'
+            : 'Restart Kylie'}
+      </button>
+      {import.meta.env.DEV && (
+        <details className="compat-details">
+          <summary>Technical details (dev)</summary>
+          <pre>{ai.loadError ?? ''}</pre>
+        </details>
+      )}
+    </div>
+  )
+}
+
 export default function App() {
   const [phase, setPhase] = useState(PHASE.BOOT)
   const [settings, setSettings] = useState(loadSettings)
@@ -73,6 +121,12 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [typeText, setTypeText] = useState('')
   const [storageEstimate, setStorageEstimate] = useState(null)
+  // When the engine hits a fatal GPU/device-lost error we show a recovery
+  // overlay and disable the main UI until the user restarts Kylie.
+  const [deviceLost, setDeviceLost] = useState(false)
+  // Sticky flag: once a generation fails, do NOT send more messages until
+  // either recovery succeeds or the user starts a New Session.
+  const generationDisabledRef = useRef(false)
   const typeRef = useRef(null)
 
   const session = useSession()
@@ -92,6 +146,15 @@ export default function App() {
     clearTimeout(toastTimerRef.current)
     toastTimerRef.current = setTimeout(() => setToast(null), ms)
   }, [])
+
+  // ---------- recovery ----------
+  const recover = useCallback(async () => {
+    setDeviceLost(false)
+    generationDisabledRef.current = false
+    session.clear()
+    const ok = await ai.recover()
+    if (ok) setPhase(PHASE.IDLE)
+  }, [ai, session])
 
   // ---------- conversation pipeline ----------
   const handleUserText = useCallback(
@@ -114,7 +177,7 @@ export default function App() {
         setPhase(PHASE.IDLE)
         return
       }
-      if (busyRef.current) return
+      if (busyRef.current || generationDisabledRef.current) return
 
       busyRef.current = true
       session.addUser(clean)
@@ -123,9 +186,11 @@ export default function App() {
       setDraft('')
 
       try {
-        const reply = await ai.generate(session.messagesRef.current, {
-          onDelta: setDraft
-        })
+        const history = session.messagesRef.current
+        const reply = await ai.generate(history, { onDelta: setDraft })
+        // If a fatal recovery was triggered mid-flight, don't speak / append — those
+        // actions will be reset by `recover()`.
+        if (generationDisabledRef.current) return
         session.addKylie(reply)
         setDraft('')
         if (voice.supports.synthesis && settings.volume > 0) {
@@ -141,7 +206,27 @@ export default function App() {
         }
       } catch (err) {
         console.error('[kylie] generation failed:', err)
-        showToast('Kylie hit a snag — try that again.', 'error')
+        // Fatal GPU errors: stop everything and show the recovery overlay.
+        // Don't keep retrying — the engine handle is poisoned.
+        const type = err instanceof EngineError ? err.type : null
+        if (type === 'device-lost' || type === 'disposed') {
+          voice.stopSpeaking()
+          generationDisabledRef.current = true
+          setDraft('')
+          setDeviceLost(true)
+          return
+        }
+        if (type === 'model-not-loaded') {
+          // Engine got unloaded between requests (e.g. user switched models
+          // and it failed). Just stay idle and let them try again.
+          showToast("Kylie isn't ready — switch models in Settings if it keeps happening.", 'error')
+        } else if (type === 'message-order') {
+          // Should not happen anymore with the sync ref; surface for debugging.
+          console.warn('[kylie] message-order error', err)
+          showToast('Kylie lost her train of thought — try again.', 'error')
+        } else {
+          showToast('Kylie hit a snag — try that again.', 'error')
+        }
         setDraft('')
         setPhase(PHASE.IDLE)
       } finally {
@@ -204,6 +289,7 @@ export default function App() {
 
   // ---------- actions ----------
   const onMicPress = useCallback(() => {
+    if (deviceLost) return
     const p = phaseRef.current
     if (p === PHASE.IDLE) {
       if (!voice.supports.recognition) {
@@ -216,13 +302,12 @@ export default function App() {
       setDraft('')
       voice.startListening({ lang: settings.lang })
     } else if (p === PHASE.LISTENING) {
-      // finalize; the transcript flows through onUserSpeech
       voice.stopListening()
     } else if (p === PHASE.SPEAKING) {
       voice.stopSpeaking()
       setPhase(PHASE.IDLE)
     }
-  }, [voice, settings.lang, showToast])
+  }, [voice, settings.lang, showToast, deviceLost])
 
   const requestNewSession = useCallback(() => {
     if (session.hasMessages) setConfirmNew(true)
@@ -256,6 +341,7 @@ export default function App() {
     async (id) => {
       setSettings((s) => ({ ...s, modelId: id }))
       setPhase(PHASE.LOADING)
+      setDeviceLost(false)
       const ok = await ai.switchModel(id)
       if (ok) {
         setPhase(PHASE.IDLE)
@@ -281,11 +367,11 @@ export default function App() {
     (e) => {
       e.preventDefault()
       const t = typeText
-      if (!t.trim()) return
+      if (!t.trim() || deviceLost) return
       setTypeText('')
       handleUserText(t, { fromMic: false })
     },
-    [typeText, handleUserText]
+    [typeText, handleUserText, deviceLost]
   )
 
   // ---------- rendering ----------
@@ -300,6 +386,10 @@ export default function App() {
 
   if (phase === PHASE.ERROR) {
     return <ModelErrorScreen error={ai.loadError} onRetry={() => window.location.reload()} />
+  }
+
+  if (deviceLost) {
+    return <DeviceLostOverlay ai={ai} onRecover={recover} />
   }
 
   const statusLine =

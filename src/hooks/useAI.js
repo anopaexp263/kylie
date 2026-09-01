@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import * as inference from '../ai/inference'
+import { EngineError } from '../ai/inference'
 import { buildMessages } from '../ai/prompts'
 import { DEFAULT_MODEL_ID } from '../ai/modelConfig'
 
 /**
- * Owns the WebLLM engine lifecycle: load, generate, reset, switch model.
+ * Owns the WebLLM engine lifecycle: load, generate, reset, switch, recover.
  * The model stays cached on-device; the conversation never leaves the app.
  */
 export function useAI() {
@@ -16,6 +17,8 @@ export function useAI() {
 
   const statusRef = useRef(status)
   statusRef.current = status
+  const modelIdRef = useRef(modelId)
+  modelIdRef.current = modelId
 
   useEffect(() => {
     let cancelled = false
@@ -28,7 +31,7 @@ export function useAI() {
     }
   }, [modelId])
 
-  /** Load the model (first run downloads + caches it). */
+  /** Load (or download) the model the first time the app boots. */
   const init = useCallback(async (id = modelId, { silent = false } = {}) => {
     setLoadError(null)
     if (!silent) setStatus('loading')
@@ -54,9 +57,19 @@ export function useAI() {
     }
   }, [modelId])
 
-  /** Generate a Kylie reply. `history` is the current session's messages. */
+  /**
+   * Generate a Kylie reply. `history` is the current session's messages.
+   *
+   * Throws `EngineError` on engine failures. The caller (App) translates
+   * `type === 'device-lost'` into a friendly recovery screen and stops
+   * invoking the engine until the user reloads.
+   */
   const generate = useCallback(async (history, { onDelta, signal } = {}) => {
-    const messages = buildMessages(history)
+    // Snapshot first: the React state array may keep racing with our ref
+    // during fast-fire generate calls, and WebLLM rejects ?last message must
+    // be user or tool? — see #MessageOrderError.
+    const snapshot = Array.isArray(history) ? history.slice() : []
+    const messages = buildMessages(snapshot)
     const reply = await inference.generate(messages, { onDelta, signal })
     return reply
   }, [])
@@ -67,29 +80,42 @@ export function useAI() {
   }, [])
 
   /** Swap to a different model preset (re-downloads if not cached). */
-  const switchModel = useCallback(async (id) => {
-    if (id === modelId && statusRef.current === 'ready') return true
-    setStatus('loading')
-    setProgress({ progress: 0, text: 'Waking up a different Kylie…' })
-    try {
-      await inference.unloadModel()
-      await inference.initModel(id, { onProgress: (r) => setProgress(r) })
-      setModelId(id)
-      setStatus('ready')
-      setProgress(null)
-      inference
-        .modelIsCached(id)
-        .then(setCached)
-        .catch(() => {})
-      return true
-    } catch (err) {
-      console.error('[kylie] model switch failed:', err)
-      setStatus('error')
-      setLoadError(err?.message || String(err))
-      setProgress(null)
-      return false
-    }
-  }, [modelId])
+  const switchModel = useCallback(
+    async (id) => {
+      if (id === modelIdRef.current && statusRef.current === 'ready') return true
+      setStatus('loading')
+      setProgress({ progress: 0, text: 'Waking up a different Kylie…' })
+      try {
+        await inference.unloadModel()
+        await inference.initModel(id, { onProgress: (r) => setProgress(r) })
+        setModelId(id)
+        setStatus('ready')
+        setProgress(null)
+        inference
+          .modelIsCached(id)
+          .then(setCached)
+          .catch(() => {})
+        return true
+      } catch (err) {
+        console.error('[kylie] model switch failed:', err)
+        setStatus('error')
+        setLoadError(err?.message || String(err))
+        setProgress(null)
+        return false
+      }
+    },
+    []
+  )
+
+  /**
+   * Recover after a device-lost error: drop the broken engine handle, then
+   * re-init the same model. Returns true if reloading succeeded.
+   */
+  const recover = useCallback(async () => {
+    inference.discardEngine()
+    inference.unloadModel().catch(() => {})
+    return await init(modelIdRef.current, { silent: false })
+  }, [init])
 
   /** Remove cached weights for a model id (user-initiated). */
   const clearCache = useCallback(async (id) => {
@@ -107,6 +133,8 @@ export function useAI() {
     generate,
     reset,
     switchModel,
-    clearCache
+    recover,
+    clearCache,
+    isEngineError: (err) => err instanceof EngineError
   }
 }
